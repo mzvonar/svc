@@ -337,10 +337,20 @@ def compose_cmd(ctx, d):
     return ["docker", "compose", *[a for f in compose_files(ctx, d) for a in ("-f", str(f))]]
 
 
+def compose_env(ctx, d):
+    """The env a compose definition's files are rendered with: its stack's, when it is a stack part. Compose
+    interpolates the files on EVERY command, `stop` and `ps` included, so a file that requires a stack variable
+    (`${DEV_ORIGIN:?…}`) refuses even a stop unless the stack's env comes with it, whatever shell the caller runs in."""
+    name = next((n for n, v in ctx.defs.items() if v is d), None)
+    sname = stack_of(ctx, name)[0] if name else None
+    return part_env(ctx, sname, name) if sname else {}
+
+
 def compose_action(ctx, d, action, env=None):
     base = compose_cmd(ctx, d)
     args = {"up": ["up", "-d"], "stop": ["stop"], "restart": ["restart"], "status": ["ps"]}[action]
-    return subprocess.run(base + args, env={**os.environ, **(env or {})}).returncode
+    env = env if env is not None else compose_env(ctx, d)
+    return subprocess.run(base + args, env={**os.environ, **env}).returncode
 
 
 def compose_project(ctx, d):
@@ -613,7 +623,7 @@ def cmd_restart(argv):
             start_stack(ctx, name, take=True)
             continue
         if "compose" in d:
-            compose_action(ctx, d, "restart", part_env(ctx, stack_of(ctx, name)[0], name) if stack_of(ctx, name)[0] else None)
+            compose_action(ctx, d, "restart")
             continue
         unit = unit_for(ctx, name)
         systemctl("stop", unit)

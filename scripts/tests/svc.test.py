@@ -320,6 +320,18 @@ port_base = 6006
         check("part env: a part's own env sees the stack's", penv["ISSUER"], "https://host.test:4330/realms/app")
         check("part env: only a shared part is marked shared", ("SVC_SHARED" in penv, "SVC_SHARED" in svc.part_env(ctx, "dev-stack", "infra", senv)),
               (False, True))
+        # Compose renders the files on every command, so a stop of a stack part needs the stack's env too: without
+        # it a file requiring `${ORIGIN:?}` refuses the stop from any shell that has not exported it.
+        seen = []
+        real_run = svc.subprocess.run
+        svc.subprocess.run = lambda args, env=None, **kw: ((seen.append((args, env)), _sp.CompletedProcess(args, 0))[1]
+                                                          if args[0] == "docker" else real_run(args, env=env, **kw))
+        try:
+            svc.stop_part(ctx, "infra")
+        finally:
+            svc.subprocess.run = real_run
+        check("compose stop: a stack part is stopped with its stack's env",
+              (seen[0][0][-1], seen[0][1].get("ORIGIN")), ("stop", "https://host.test:4330"))
         cfg = svc.config_json(ctx)
         kinds = {r["name"]: r["kind"] for r in cfg["services"]}
         check("config --json: kinds", kinds, {"dev-stack": "stack", "infra": "compose", "backend": "cmd", "frontend": "cmd", "storybook": "cmd"})

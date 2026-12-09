@@ -15,6 +15,7 @@ neither had ever been executed by a test:
 `/proc` is read through `proc_stat` / `proc_cmdline`, so the process tree here is SYNTHETIC: the
 tests monkeypatch those two readers and assert on the walk, rather than spawning anything.
 """
+import importlib.machinery
 import importlib.util
 import os
 import pathlib
@@ -255,6 +256,95 @@ else:
                            f"executable line(s):\n     " + "\n     ".join(d[:12]))
     else:
         ok("copy parity: plugin-freshness.sh matches the canonical one line for line, comments aside")
+
+# ---- stacks ------------------------------------------------------------------
+# A stack starts its parts with one environment, from one worktree; its load-bearing parts (every part not
+# `shared`) decide whose stack it is. Built on a temp repo: Ctx reads git, and resolve_env runs bash in the worktree.
+import json as _json
+import subprocess as _sp
+with tempfile.TemporaryDirectory() as td:
+    repo = pathlib.Path(td) / "app"
+    (repo / "dev").mkdir(parents=True)
+    _sp.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "dev" / "compose.yaml").write_text("name: app-dev\nservices: {}\n")
+    (repo / "dev" / "compose.lan.yaml").write_text("services: {}\n")
+    (repo / "services.toml").write_text("""
+[dev-stack]
+title = "Dev stack"
+stack = ["infra", "backend", "frontend"]
+env = { ORIGIN = "https://$(echo host.test):4330" }
+url = "$ORIGIN"
+
+[infra]
+compose = ["dev/compose.yaml", "dev/compose.lan.yaml"]
+shared = true
+
+[backend]
+cmd = "./run-backend"
+env = { ISSUER = "$ORIGIN/realms/app" }
+
+[frontend]
+cmd = "./run-frontend"
+
+[storybook]
+cmd = "pnpm storybook"
+port_base = 6006
+""")
+    # The fallback parser (a Python before 3.11, as `/usr/bin/env python3` finds on a box with an old system Python)
+    # must read a stack exactly as tomllib does, or the stack's list and env tables arrive as plain strings.
+    try:
+        import tomllib
+        text = (repo / "services.toml").read_text()
+        check("fallback parser: reads a stack exactly as tomllib does", svc.parse_toml_min(text), tomllib.loads(text))
+    except ModuleNotFoundError:
+        ok("fallback parser: no tomllib here to compare with — SKIPPED, not verified")
+    cwd = os.getcwd()
+    os.chdir(repo)
+    try:
+        ctx = svc.Ctx()
+        check("stack: parts in their listed order", svc.stack_parts(ctx, "dev-stack"), ["infra", "backend", "frontend"])
+        check("stack: load-bearing = every part not shared", svc.load_bearing(ctx, "dev-stack"), ["backend", "frontend"])
+        check("stack: a part is one per machine by default (its stack's slug)", svc.unit_for(ctx, "backend"),
+              "svc-backend@global.service")
+        check("stack: a service outside any stack keeps its worktree slug", svc.unit_for(ctx, "storybook"),
+              f"svc-storybook@{ctx.slug}.service")
+        check("stack: compose takes a list of files, base first",
+              [pathlib.Path(a).name for a in svc.compose_cmd(ctx, ctx.defs["infra"]) if a.endswith(".yaml")],
+              ["compose.yaml", "compose.lan.yaml"])
+        check("stack: the compose project is the first file's name:", svc.compose_project(ctx, ctx.defs["infra"]), "app-dev")
+        senv = svc.stack_env(ctx, "dev-stack")
+        check("stack env: a value is shell-expanded", senv["ORIGIN"], "https://host.test:4330")
+        check("stack env: url sees the env before it", senv["SVC_URL"], "https://host.test:4330")
+        check("stack env: names the stack and its title", (senv["SVC_STACK"], senv["SVC_STACK_TITLE"]), ("dev-stack", "Dev stack"))
+        penv = svc.part_env(ctx, "dev-stack", "backend", senv)
+        check("part env: a part's own env sees the stack's", penv["ISSUER"], "https://host.test:4330/realms/app")
+        check("part env: only a shared part is marked shared", ("SVC_SHARED" in penv, "SVC_SHARED" in svc.part_env(ctx, "dev-stack", "infra", senv)),
+              (False, True))
+        cfg = svc.config_json(ctx)
+        kinds = {r["name"]: r["kind"] for r in cfg["services"]}
+        check("config --json: kinds", kinds, {"dev-stack": "stack", "infra": "compose", "backend": "cmd", "frontend": "cmd", "storybook": "cmd"})
+        check("config --json: a part names its stack", next(r["stack"] for r in cfg["services"] if r["name"] == "frontend"), "dev-stack")
+        # A value holding a double quote would break out of the quoting it is expanded in: refused, not run.
+        try:
+            svc.resolve_env(ctx, {"X": 'a"; touch pwned; "'})
+            bad("env: a double quote is refused", "resolved instead of dying")
+        except SystemExit:
+            check("env: a double quote is refused, nothing runs", (repo / "pwned").exists(), False)
+        # Stacks do not nest, and a part must be defined.
+        ctx.defs["outer"] = {"stack": ["dev-stack"]}
+        try:
+            svc.stack_parts(ctx, "outer")
+            bad("stack: a stack inside a stack is refused", "accepted")
+        except SystemExit:
+            ok("stack: a stack inside a stack is refused")
+        ctx.defs["broken"] = {"stack": ["nope"]}
+        try:
+            svc.stack_parts(ctx, "broken")
+            bad("stack: an undefined part is refused", "accepted")
+        except SystemExit:
+            ok("stack: an undefined part is refused")
+    finally:
+        os.chdir(cwd)
 
 print(f"\n  {PASS} passed, {FAIL} failed")
 sys.exit(0 if FAIL == 0 else 1)

@@ -86,6 +86,10 @@ rather than leaving a process nobody can identify.
   anything that should outlive the session.
 - Before starting anything: `svc status` — it is usually already running.
   Reuse it; read its port from the PORT column.
+- **When the repo declares a stack, start the stack, not its parts.** "Start
+  the dev server" means `svc up <stack>` (see Stacks below), never the parts
+  one by one: a backend from one worktree and a frontend from another serve
+  neither branch.
 - Never kill PIDs of managed processes. Use `svc stop` / `svc restart`.
 - Do not stop services in OTHER worktrees/instances unless asked — they
   belong to other sessions.
@@ -100,7 +104,7 @@ svc stop <name>          # bare name = this worktree's instance
 svc down                 # stop everything of THIS worktree
 svc logs <name> [-n 500] # journalctl underneath; add -f only if user asks
 svc run --name x -- cmd  # tracked ad-hoc process (see below)
-svc config               # parsed services.toml + this worktree's slug/ports
+svc config [--json]      # parsed services.toml + this worktree's slug/ports
 svc web                  # URL of the human web UI
 ```
 
@@ -122,6 +126,48 @@ singleton = true         # one per machine, shared by all worktrees
 The dev server must read its port from `$PORT`. Each worktree of the same
 repo gets a distinct instance (`svc status` column INSTANCE) and a stable
 distinct port. If a repo has no `services.toml` and needs one, propose it.
+
+## Stacks: everything one thing needs, from one worktree
+
+```toml
+[dev-stack]
+title = "Dev stack"
+stack = ["infra", "backend", "frontend"]   # start order
+env = { ORIGIN = "https://$(hostname -f):4330" }   # shell-expanded once, given to every part
+url = "$ORIGIN"                            # what `svc status` says it serves at
+prepare = "./dev/setup.sh"                 # optional: runs in the worktree before any part
+
+[infra]
+compose = ["dev/compose.yaml", "dev/compose.lan.yaml"]   # a list: base, then overlays
+shared = true          # any worktree's will do; not what the stack serves
+
+[backend]
+cmd = "./gradlew bootRun"
+env = { ISSUER = "$ORIGIN/realms/app" }    # a part's own env sees the stack's
+
+[frontend]
+cmd = "pnpm dev"
+```
+
+- **Load-bearing parts** are every part not marked `shared`: they serve the
+  worktree's branch, and the worktree they run from owns the stack.
+  `svc status` ends with a line per running stack: `Dev stack [dev-stack]:
+  serving <worktree> (<branch>)  <url>`. Read it before telling the user what
+  they are looking at; `MIXED:` there means the parts serve different trees.
+- `svc up dev-stack` runs `prepare`, then each part in order. A shared part
+  already running is left to compose (it recreates only what differs). If the
+  stack already serves ANOTHER worktree, `up` says so and starts nothing.
+- **Taking it over** is `svc restart dev-stack` from your worktree: the
+  load-bearing parts restart from here, the shared ones keep running. It takes
+  the stack from whoever else is using it, so do it only when the user asked
+  for this worktree to be served.
+- `svc stop dev-stack` stops the load-bearing parts. `svc stop infra` stops a
+  shared part; `svc down` never does.
+- A part can still be named on its own (`svc logs backend`, `svc restart
+  backend`); it gets its stack's env either way. Its unit is one per machine
+  unless the stack says `singleton = false`.
+- Write lists and `env` tables on one line: svc reads them without `tomllib` too (a Python
+  before 3.11), but only in their one-line form.
 
 ## Ad-hoc processes
 

@@ -10,6 +10,9 @@ cgroups so nothing dangles. svc is only the convention layer:
     N deterministic ports)
   - ad-hoc processes are tagged with the PID that started them and reaped
     by `svc gc` (run from a systemd timer) once that owner is gone
+  - a stack names the services that make one thing work (infrastructure, a
+    backend, a frontend) and starts them together from one worktree, with one
+    environment; its load-bearing parts say which worktree it serves
 
 Linux only. State: ~/.local/state/svc/ports.json
 """
@@ -71,8 +74,18 @@ def sanitize(s):
 
 # ---------------------------------------------------------------- config
 
+TOML_STR = r'"((?:[^"\\]|\\.)*)"'
+
+
+def toml_unquote(body):
+    return re.sub(r'\\(["\\])', r"\1", body)
+
+
 def parse_toml_min(text):
-    """Fallback parser for the services.toml subset (tables, str/int/bool)."""
+    """Fallback parser for the services.toml subset, for a Python without tomllib (before 3.11), which is what
+    `/usr/bin/env python3` finds on a box whose system Python is older and whose newer one is not on a service's PATH:
+    tables; string, integer and boolean values; one-line arrays of strings (`stack = ["a", "b"]`); and one-line
+    inline tables of strings (`env = { K = "v" }`). A comment after a value is dropped."""
     data, cur = {}, None
     for raw in text.splitlines():
         line = raw.strip()
@@ -82,12 +95,23 @@ def parse_toml_min(text):
         if m:
             cur = data.setdefault(m.group(1).strip('"'), {})
             continue
-        m = re.match(r"([A-Za-z0-9_-]+)\s*=\s*(.+?)\s*(#.*)?$", line)
-        if m and cur is not None:
-            k, v = m.group(1), m.group(2).strip()
-            if v.startswith('"') and v.endswith('"'):
-                cur[k] = v[1:-1]
-            elif v in ("true", "false"):
+        m = re.match(r"([A-Za-z0-9_-]+)\s*=\s*(.*)$", line)
+        if not m or cur is None:
+            continue
+        k, rest = m.group(1), m.group(2).strip()
+        if rest.startswith('"'):
+            sm = re.match(TOML_STR, rest)
+            cur[k] = toml_unquote(sm.group(1)) if sm else rest
+        elif rest.startswith("["):
+            body = re.match(r"\[(.*)\]", rest)
+            cur[k] = [toml_unquote(x) for x in re.findall(TOML_STR, body.group(1) if body else rest)]
+        elif rest.startswith("{"):
+            body = re.match(r"\{(.*)\}", rest)
+            pairs = re.findall(r"([A-Za-z0-9_-]+)\s*=\s*" + TOML_STR, body.group(1) if body else rest)
+            cur[k] = {pk: toml_unquote(pv) for pk, pv in pairs}
+        else:
+            v = rest.split("#", 1)[0].strip()
+            if v in ("true", "false"):
                 cur[k] = v == "true"
             elif re.fullmatch(r"-?\d+", v):
                 cur[k] = int(v)
@@ -267,10 +291,17 @@ def is_active(unit):
     return systemctl("is-active", "--quiet", unit).returncode == 0
 
 
+def slug_for(ctx, name):
+    """A service's instance: "global" for a singleton, else this worktree's slug. A stack's part takes its stack's:
+    a stack is one per machine unless it says `singleton = false`."""
+    sname, sd = stack_of(ctx, name)
+    d = sd if sd is not None else ctx.defs.get(name, {})
+    single = d.get("singleton", sd is not None)
+    return "global" if single else ctx.slug
+
+
 def unit_for(ctx, name):
-    d = ctx.defs.get(name, {})
-    slug = "global" if d.get("singleton") else ctx.slug
-    return f"svc-{name}@{slug}.service"
+    return f"svc-{name}@{slug_for(ctx, name)}.service"
 
 
 def resolve_unit(arg, ctx=None):
@@ -289,25 +320,201 @@ def resolve_unit(arg, ctx=None):
 
 # ---------------------------------------------------------------- compose passthrough
 
+def as_list(v):
+    return list(v) if isinstance(v, (list, tuple)) else [v]
+
+
+def compose_files(ctx, d):
+    """`compose` is one file or a list of them (an overlay after its base), relative to the worktree."""
+    files = [ctx.top / f for f in as_list(d["compose"])]
+    for f in files:
+        if not f.exists():
+            die(f"compose file not found: {f}")
+    return files
+
+
 def compose_cmd(ctx, d):
-    f = ctx.top / d["compose"]
-    if not f.exists():
-        die(f"compose file not found: {f}")
-    return ["docker", "compose", "-f", str(f)]
+    return ["docker", "compose", *[a for f in compose_files(ctx, d) for a in ("-f", str(f))]]
 
 
-def compose_action(ctx, d, action):
+def compose_action(ctx, d, action, env=None):
     base = compose_cmd(ctx, d)
     args = {"up": ["up", "-d"], "stop": ["stop"], "restart": ["restart"], "status": ["ps"]}[action]
-    subprocess.run(base + args)
+    return subprocess.run(base + args, env={**os.environ, **(env or {})}).returncode
+
+
+def compose_project(ctx, d):
+    """The compose project a definition names: its first file's top-level `name:`, else the folder that file is in
+    (compose's own default). Every worktree's copy of the file names the same project, so this is how a running
+    stack is found whichever worktree started it."""
+    first = compose_files(ctx, d)[0]
+    m = re.search(r"^name:\s*['\"]?([A-Za-z0-9_.-]+)", first.read_text(), re.M)
+    return m.group(1) if m else re.sub(r"[^a-z0-9_-]", "", first.parent.name.lower())
+
+
+def compose_state(ctx, d):
+    """{running: n, worktrees: [...]} of a compose definition's project, from Docker's own labels: `docker compose ps`
+    refuses a checkout whose .env lacks a variable the file interpolates, and the label of the file each container was
+    started from says which worktree it came from. Most containers first."""
+    rel = os.path.relpath(compose_files(ctx, d)[0], ctx.top)
+    r = sh(["docker", "ps", "--filter", f"label=com.docker.compose.project={compose_project(ctx, d)}",
+            "--format", '{{.Label "com.docker.compose.project.config_files"}}'])
+    if r.returncode != 0:
+        return {"running": None, "worktrees": []}
+    counts = {}
+    for line in r.stdout.splitlines():
+        first = line.split(",")[0].strip()
+        wt = first[: -len(rel) - 1] if first.endswith("/" + rel) else os.path.dirname(first)
+        counts[wt] = counts.get(wt, 0) + 1
+    return {"running": sum(counts.values()), "worktrees": sorted(counts, key=lambda w: -counts[w])}
+
+
+# ---------------------------------------------------------------- stacks
+
+ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def is_stack(d):
+    return isinstance(d, dict) and "stack" in d
+
+
+def stack_of(ctx, name):
+    """(stack name, stack definition) of the stack listing this service, or (None, None)."""
+    for sname, d in ctx.defs.items():
+        if is_stack(d) and name in as_list(d["stack"]):
+            return sname, d
+    return None, None
+
+
+def stack_parts(ctx, sname):
+    d = ctx.defs[sname]
+    parts = as_list(d["stack"])
+    for p in parts:
+        if p not in ctx.defs:
+            die(f"stack '{sname}' lists '{p}', which services.toml does not define")
+        if is_stack(ctx.defs[p]):
+            die(f"stack '{sname}' lists '{p}', which is a stack itself: stacks do not nest")
+    return parts
+
+
+def resolve_env(ctx, raw, base=None):
+    """An `env` table with its values expanded by the shell, in the worktree, in order: each value sees the ones
+    before it and `base` (`DEV_ORIGIN = "https://$(hostname -f):4330"`, then `"$DEV_ORIGIN/realms/rnpp"`).
+    Resolved once per start, so every part of a stack gets the same values."""
+    raw = raw or {}
+    if not isinstance(raw, dict):
+        die("`env` must be a table: env = { NAME = \"value\" }")
+    if not raw:
+        return {}
+    lines = ["set -e"]
+    for k, v in raw.items():
+        if not ENV_KEY.match(k):
+            die(f"env: '{k}' is not a variable name")
+        if '"' in str(v):
+            die(f"env {k}: a value cannot hold a double quote (it is expanded inside one)")
+        lines.append(f'export {k}="{v}"')
+    lines.append('printf "%s\\0" ' + " ".join(f'"${{{k}}}"' for k in raw))
+    r = subprocess.run(["/bin/bash", "-c", "\n".join(lines)], cwd=ctx.top, text=True, capture_output=True,
+                       env={**os.environ, **(base or {})})
+    if r.returncode != 0:
+        die(f"env could not be resolved: {r.stderr.strip()}")
+    return dict(zip(raw, r.stdout.split("\0")[:-1]))
+
+
+def stack_env(ctx, sname):
+    """The stack's environment: its `env`, then SVC_URL (its `url` expanded) and the names that tie a unit to it."""
+    d = ctx.defs[sname]
+    env = resolve_env(ctx, d.get("env"))
+    url = resolve_env(ctx, {"SVC_URL": d["url"]}, env)["SVC_URL"] if d.get("url") else ""
+    return {**env, "SVC_STACK": sname, "SVC_STACK_TITLE": d.get("title", sname), "SVC_URL": url}
+
+
+def part_env(ctx, sname, part, senv=None):
+    senv = senv if senv is not None else stack_env(ctx, sname)
+    d = ctx.defs[part]
+    return {**senv, **resolve_env(ctx, d.get("env"), senv), **({"SVC_SHARED": "1"} if d.get("shared") else {})}
+
+
+def load_bearing(ctx, sname):
+    """A stack's parts that serve the worktree's code: every part not marked `shared`. They decide whose stack it is."""
+    return [p for p in stack_parts(ctx, sname) if not ctx.defs[p].get("shared")]
+
+
+def stack_owners(ctx, sname):
+    """The worktrees the stack's running load-bearing units were started from."""
+    owners = []
+    for p in load_bearing(ctx, sname):
+        if "compose" in ctx.defs[p]:
+            owners += compose_state(ctx, ctx.defs[p])["worktrees"][:1]
+            continue
+        unit = unit_for(ctx, p)
+        if is_active(unit):
+            owners.append(unit_env(unit).get("SVC_WORKTREE", ""))
+    return sorted(set(owners))
+
+
+def branch_of(wt):
+    r = sh(["git", "-C", wt, "branch", "--show-current"])
+    name = r.stdout.strip()
+    if name:
+        return name
+    r = sh(["git", "-C", wt, "rev-parse", "--short", "HEAD"])
+    return f"detached {r.stdout.strip()}" if r.returncode == 0 else ""
+
+
+def stop_part(ctx, part):
+    d = ctx.defs[part]
+    if "compose" in d:
+        compose_action(ctx, d, "stop")
+        return
+    unit = unit_for(ctx, part)
+    systemctl("stop", unit)
+    systemctl("reset-failed", unit)
+    print(f"{part}: stopped ({unit})")
+
+
+def start_stack(ctx, sname, take=False):
+    """Start a stack's parts in order from this worktree. A shared part already running (from any worktree) is reused;
+    a load-bearing part running for ANOTHER worktree stops the start unless `take` (svc restart), which restarts every
+    load-bearing part from here and leaves the shared ones running."""
+    d = ctx.defs[sname]
+    title = d.get("title", sname)
+    parts = stack_parts(ctx, sname)
+    owners = [w for w in stack_owners(ctx, sname) if w and w != str(ctx.top)]
+    if owners and not take:
+        print(f"{title}: running for {', '.join(owners)} -- `svc restart {sname}` here takes it over")
+        return
+    senv = stack_env(ctx, sname)
+    if d.get("prepare"):
+        # What the worktree needs before any part can start (secrets, a certificate), run here, in the foreground.
+        r = subprocess.run(["/bin/bash", "-lc", d["prepare"]], cwd=ctx.top, env={**os.environ, **senv})
+        if r.returncode != 0:
+            die(f"{title}: prepare failed (exit {r.returncode}); nothing started")
+    if take:
+        for p in reversed(load_bearing(ctx, sname)):
+            stop_part(ctx, p)
+    for p in parts:
+        pd = ctx.defs[p]
+        env = part_env(ctx, sname, p, senv)
+        if "compose" in pd:
+            # Compose recreates only the containers whose definition changed, so a running shared stack mostly stays up.
+            if compose_action(ctx, pd, "up", env) != 0:
+                die(f"{p}: docker compose up failed (above); {title} not started")
+            print(f"{p}: up (compose {', '.join(as_list(pd['compose']))})")
+        else:
+            start_service(ctx, p, env)
+    where = f"{ctx.top.name} ({branch_of(str(ctx.top))})"
+    print(f"{title}: serving {where}{' at ' + senv['SVC_URL'] if senv['SVC_URL'] else ''}")
 
 
 # ---------------------------------------------------------------- commands
 
-def start_service(ctx, name):
+def start_service(ctx, name, extra_env=None):
     d = ctx.service(name)
+    if extra_env is None and stack_of(ctx, name)[0]:
+        extra_env = part_env(ctx, stack_of(ctx, name)[0], name)  # a part named on its own still gets its stack's env
     if "compose" in d:
-        compose_action(ctx, d, "up")
+        compose_action(ctx, d, "up", extra_env)
         return
     if "cmd" not in d:
         die(f"service '{name}' has neither cmd nor compose")
@@ -316,8 +523,9 @@ def start_service(ctx, name):
         print(f"{name}: already running ({unit})")
         return
     systemctl("reset-failed", unit)
-    slug = "global" if d.get("singleton") else ctx.slug
+    slug = slug_for(ctx, name)
     env = {
+        **(extra_env or {}),
         "SVC_KIND": "service",
         "SVC_SERVICE": name,
         "SVC_SLUG": slug,
@@ -346,11 +554,16 @@ def start_service(ctx, name):
 
 def cmd_up(argv):
     ctx = Ctx()
-    names = argv or list(ctx.defs)
+    # No names: every stack, and every service no stack lists.
+    in_stacks = {p for d in ctx.defs.values() if is_stack(d) for p in as_list(d["stack"])}
+    names = argv or [n for n in ctx.defs if n not in in_stacks]
     if not names:
         die("no services.toml at repo root and no service named")
     for name in names:
-        start_service(ctx, name)
+        if is_stack(ctx.service(name)):
+            start_stack(ctx, name)
+        else:
+            start_service(ctx, name)
 
 
 def cmd_stop(argv):
@@ -358,6 +571,11 @@ def cmd_stop(argv):
         die("usage: svc stop <service|unit> | svc down")
     for arg in argv:
         ctx = None if "@" in arg else Ctx()
+        if ctx and arg in ctx.defs and is_stack(ctx.defs[arg]):
+            # A stack stops its load-bearing parts; the shared ones keep serving whoever else uses them.
+            for p in reversed(load_bearing(ctx, arg)):
+                stop_part(ctx, p)
+            continue
         if ctx and arg in ctx.defs and "compose" in ctx.defs[arg]:
             compose_action(ctx, ctx.defs[arg], "stop")
             continue
@@ -378,7 +596,7 @@ def cmd_down(_argv):
             print(f"stopped {u['unit']}")
             n += 1
     for name, d in ctx.defs.items():
-        if "compose" in d:
+        if "compose" in d and not d.get("shared"):  # a shared one serves other worktrees too: `svc stop <name>` stops it
             compose_action(ctx, d, "stop")
             n += 1
     if n == 0:
@@ -391,8 +609,11 @@ def cmd_restart(argv):
     ctx = Ctx()
     for name in argv:
         d = ctx.service(name)
+        if is_stack(d):
+            start_stack(ctx, name, take=True)
+            continue
         if "compose" in d:
-            compose_action(ctx, d, "restart")
+            compose_action(ctx, d, "restart", part_env(ctx, stack_of(ctx, name)[0], name) if stack_of(ctx, name)[0] else None)
             continue
         unit = unit_for(ctx, name)
         systemctl("stop", unit)
@@ -476,6 +697,10 @@ def collect_rows():
             "since": props.get("ActiveEnterTimestamp", ""),
             "owner": opid or "",
             "owner_alive": bool(opid) and owner_alive(int(opid), env.get("SVC_OWNER_START", "?")),
+            "stack": env.get("SVC_STACK", ""),
+            "stack_title": env.get("SVC_STACK_TITLE", ""),
+            "shared": env.get("SVC_SHARED") == "1",
+            "url": env.get("SVC_URL", ""),
         }
         rows.append(row)
         seen.add((row["slug"], row["service"]))
@@ -488,6 +713,7 @@ def collect_rows():
                     "service": service, "slug": slug, "kind": "service",
                     "state": "stopped", "port": str(info["port"]), "pid": "",
                     "wt": info.get("wt", ""), "since": "", "owner": "", "owner_alive": False,
+                    "stack": "", "stack_title": "", "shared": False, "url": "",
                 })
     return sorted(rows, key=lambda r: (r["slug"], r["service"]))
 
@@ -499,22 +725,32 @@ def cmd_status(argv):
         return
     if not rows:
         print("no managed processes (and no known stopped services)")
-        return
     cols = ["SERVICE", "INSTANCE", "KIND", "STATE", "PORT", "PID", "OWNER"]
     table = []
     for r in rows:
         owner = r["owner"] and (r["owner"] + ("" if r["owner_alive"] else " (dead)")) or "-"
         table.append([r["service"], r["slug"], r["kind"], r["state"], r["port"] or "-", r["pid"] or "-", owner])
-    widths = [max(len(c), *(len(row[i]) for row in table)) for i, c in enumerate(cols)]
-    print("  ".join(c.ljust(widths[i]) for i, c in enumerate(cols)))
-    for row in table:
-        print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+    if table:
+        widths = [max(len(c), *(len(row[i]) for row in table)) for i, c in enumerate(cols)]
+        print("  ".join(c.ljust(widths[i]) for i, c in enumerate(cols)))
+        for row in table:
+            print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+    stacks = {}
+    for r in rows:
+        if r["stack"] and r["state"].startswith("active") and not r["shared"]:
+            stacks.setdefault(r["stack"], {"title": r["stack_title"] or r["stack"], "url": r["url"], "wts": set()})["wts"].add(r["wt"])
+    for sname, st in sorted(stacks.items()):
+        wts = sorted(w for w in st["wts"] if w)
+        where = (f"{Path(wts[0]).name} ({branch_of(wts[0])})" if len(wts) == 1
+                 else "MIXED: " + ", ".join(Path(w).name for w in wts))
+        print(f"\n{st['title']} [{sname}]: serving {where}{'  ' + st['url'] if st['url'] else ''}")
     try:
         ctx = Ctx()
         for name, d in ctx.defs.items():
             if "compose" in d:
-                print(f"\ncompose [{name}] ({d['compose']}):")
-                compose_action(ctx, d, "status")
+                state = compose_state(ctx, d)
+                origin = ", ".join(Path(w).name for w in state["worktrees"]) or "-"
+                print(f"compose [{name}]: {state['running'] if state['running'] is not None else '?'} running, started from {origin}")
     except SystemExit:
         pass
 
@@ -560,8 +796,33 @@ def cmd_ports(_argv):
             print(f"{info['port']}  {key}  {slug}  {info.get('wt', '')}")
 
 
-def cmd_config(_argv):
+def config_json(ctx):
+    out = []
+    for name, d in ctx.defs.items():
+        if not isinstance(d, dict):
+            continue
+        sname, _ = stack_of(ctx, name)
+        row = {"name": name, "kind": "stack" if is_stack(d) else "compose" if "compose" in d else "cmd",
+               "title": d.get("title", name), "stack": sname, "shared": bool(d.get("shared"))}
+        if is_stack(d):
+            row["parts"] = as_list(d["stack"])
+            row["load_bearing"] = load_bearing(ctx, name)
+            row["url"] = d.get("url", "")
+        elif "compose" in d:
+            row["compose"] = as_list(d["compose"])
+            row["project"] = compose_project(ctx, d)
+        else:
+            row["unit"] = unit_for(ctx, name)
+            row["singleton"] = slug_for(ctx, name) == "global"
+        out.append(row)
+    return {"repo": ctx.repo, "worktree": str(ctx.top), "slug": ctx.slug, "services": out}
+
+
+def cmd_config(argv):
     ctx = Ctx()
+    if "--json" in argv:
+        print(json.dumps(config_json(ctx), indent=1))
+        return
     print(f"repo:     {ctx.repo}")
     print(f"worktree: {ctx.top}")
     print(f"slug:     {ctx.slug}")
@@ -571,10 +832,13 @@ def cmd_config(_argv):
     ports = load_ports()
     print("services:")
     for name, d in ctx.defs.items():
-        slug = "global" if d.get("singleton") else ctx.slug
+        slug = slug_for(ctx, name)
         alloc = ports.get(f"{ctx.repo}/{name}", {}).get(slug, {}).get("port")
-        if "compose" in d:
-            print(f"  {name}: compose {d['compose']}")
+        if is_stack(d):
+            parts = ", ".join(p + (" (shared)" if ctx.defs.get(p, {}).get("shared") else "") for p in as_list(d["stack"]))
+            print(f"  {name}: stack \"{d.get('title', name)}\" = {parts}")
+        elif "compose" in d:
+            print(f"  {name}: compose {', '.join(as_list(d['compose']))}")
         else:
             port = f" port_base={d['port_base']} allocated={alloc or '-'}" if "port_base" in d else ""
             print(f"  {name}: {d.get('cmd', '?')}{port} -> {unit_for(ctx, name)}")
@@ -597,7 +861,7 @@ usage:
   svc run [--name n] -- cmd  tracked ad-hoc process; reaped when starter exits
   svc gc [--dry-run]         reap ad-hoc units with dead owners / removed worktrees
   svc ports                  port allocations
-  svc config                 parsed services.toml + slug for this worktree
+  svc config [--json]        parsed services.toml + slug for this worktree
   svc web                    web UI URL
 
 services.toml (repo root):
@@ -609,6 +873,21 @@ services.toml (repo root):
   [tunnel]
   cmd = "cloudflared tunnel run dev"
   singleton = true           # one per machine, not per worktree
+
+  [dev-stack]                # a stack: `svc up dev-stack` starts its parts in order from this worktree
+  title = "Dev stack"
+  stack = ["infra", "backend", "frontend"]
+  env = { ORIGIN = "https://$(hostname -f):4330" }   # shell-expanded once, given to every part
+  url = "$ORIGIN"            # what `svc status` says it serves at
+  prepare = "./dev/setup.sh" # optional: run in the worktree before any part starts
+  [infra]
+  compose = ["dev/compose.yaml", "dev/compose.lan.yaml"]
+  shared = true              # any worktree's will do: reused, not what the stack serves
+  [backend]                  # parts not marked shared are load-bearing: they serve this worktree's branch
+  cmd = "./gradlew bootRun"
+  env = { ISSUER = "$ORIGIN/realms/app" }
+  `svc restart dev-stack` from another worktree takes the stack over: its load-bearing
+  parts restart from there, the shared ones keep running.
 """
 
 

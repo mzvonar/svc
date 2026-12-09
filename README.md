@@ -60,6 +60,35 @@ cmd = "cloudflared tunnel run dev"
 singleton = true           # one per machine
 ```
 
+A **stack** starts everything one thing needs from one worktree, with one environment, and says which worktree and
+branch it serves:
+
+```toml
+[dev-stack]
+title = "Dev stack"
+stack = ["infra", "backend", "frontend"]          # start order
+env = { ORIGIN = "https://$(hostname -f):4330" }   # shell-expanded once, given to every part
+url = "$ORIGIN"
+prepare = "./dev/setup.sh"                        # optional, runs in the worktree first
+
+[infra]
+compose = ["dev/compose.yaml", "dev/compose.lan.yaml"]
+shared = true            # not load-bearing: any worktree's will do
+
+[backend]
+cmd = "./gradlew bootRun"
+env = { ISSUER = "$ORIGIN/realms/app" }
+
+[frontend]
+cmd = "pnpm dev"
+```
+
+`svc up dev-stack` starts it; `svc restart dev-stack` from another worktree takes it over (the parts not marked
+`shared` restart from there); `svc stop dev-stack` stops those parts and leaves the shared ones running;
+`svc status` ends with `Dev stack [dev-stack]: serving <worktree> (<branch>)  <url>`. `svc config --json` gives the
+definitions to tools. Write a stack's lists and `env` tables on one line: on a Python before 3.11 (no `tomllib`) svc
+reads only that form.
+
 ## Claude Code integration
 
 `skills/dev-services/` contains a `dev-services` skill teaching sessions to check

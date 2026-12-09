@@ -98,10 +98,11 @@ rather than leaving a process nobody can identify.
 
 ```
 svc status [--json]      # everything on this machine, all worktrees
-svc up [name]            # start service(s) defined in ./services.toml (idempotent)
+svc up [name]            # start service(s) defined in ./services.toml (idempotent);
+                         #   exits 3 when a stack it names serves another worktree
 svc restart <name>       # after changing config/env of a service
 svc stop <name>          # bare name = this worktree's instance
-svc down                 # stop everything of THIS worktree
+svc down                 # stop what serves THIS worktree; shared stack parts stay up
 svc logs <name> [-n 500] # journalctl underneath; add -f only if user asks
 svc run --name x -- cmd  # tracked ad-hoc process (see below)
 svc config [--json]      # parsed services.toml + this worktree's slug/ports
@@ -151,23 +152,28 @@ cmd = "pnpm dev"
 
 - **Load-bearing parts** are every part not marked `shared`: they serve the
   worktree's branch, and the worktree they run from owns the stack.
-  `svc status` ends with a line per running stack: `Dev stack [dev-stack]:
-  serving <worktree> (<branch>)  <url>`. Read it before telling the user what
-  they are looking at; `MIXED:` there means the parts serve different trees.
+  Under its table, `svc status` prints a line per running stack: `Dev stack
+  [dev-stack]: serving <worktree> (<branch>) at <url>`. Read it before telling
+  the user what they are looking at; `MIXED:` there means the parts serve
+  different trees.
 - `svc up dev-stack` runs `prepare`, then each part in order. A shared part
   already running is left to compose (it recreates only what differs). If the
-  stack already serves ANOTHER worktree, `up` says so and starts nothing.
+  stack already serves ANOTHER worktree, `up` says so, starts nothing and exits
+  3: do not report it as started.
 - **Taking it over** is `svc restart dev-stack` from your worktree: the
-  load-bearing parts restart from here, the shared ones keep running. It takes
+  load-bearing parts restart from here; compose keeps the shared ones running,
+  recreating only the containers whose definition differs here. It takes
   the stack from whoever else is using it, so do it only when the user asked
   for this worktree to be served.
 - `svc stop dev-stack` stops the load-bearing parts. `svc stop infra` stops a
-  shared part; `svc down` never does.
+  shared part; `svc down` never does, and stops the load-bearing ones only when
+  they serve this worktree.
 - A part can still be named on its own (`svc logs backend`, `svc restart
   backend`); it gets its stack's env either way. Its unit is one per machine
   unless the stack says `singleton = false`.
-- Write lists and `env` tables on one line: svc reads them without `tomllib` too (a Python
-  before 3.11), but only in their one-line form.
+- Write `env` tables on one line. Without `tomllib` (a Python before 3.11) svc
+  reads the common TOML subset itself and refuses anything else with its line
+  number.
 
 ## Ad-hoc processes
 

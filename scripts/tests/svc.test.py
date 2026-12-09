@@ -14,13 +14,18 @@ neither had ever been executed by a test:
 
 `/proc` is read through `proc_stat` / `proc_cmdline`, so the process tree here is SYNTHETIC: the
 tests monkeypatch those two readers and assert on the walk, rather than spawning anything.
+
+The stack tests run `git init` in a temp directory and let `resolve_env` run `/bin/bash`; systemd and
+Docker are always stubbed, so nothing is started and nothing beyond git and bash is needed.
 """
+import contextlib
 import importlib.machinery
 import importlib.util
 import os
 import pathlib
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 
@@ -46,6 +51,28 @@ def bad(what, detail):
 
 def check(what, got, want):
     ok(what) if got == want else bad(what, f"got {got!r}, want {want!r}")
+
+
+@contextlib.contextmanager
+def stub(**attrs):
+    """Replace svc functions for the block, and put the real ones back whatever happens."""
+    saved = {k: getattr(svc, k) for k in attrs}
+    for k, v in attrs.items():
+        setattr(svc, k, v)
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            setattr(svc, k, v)
+
+
+def dies(fn, *args, **kw):
+    """The exit code fn exits with, or None when it returns."""
+    try:
+        fn(*args, **kw)
+    except SystemExit as e:
+        return e.code
+    return None
 
 
 def fake_tree(procs):
@@ -257,15 +284,224 @@ else:
     else:
         ok("copy parity: plugin-freshness.sh matches the canonical one line for line, comments aside")
 
+# ---- the fallback TOML parser -----------------------------------------------------
+# What it reads is fixed here, so it is checked on the Pythons it exists for (before 3.11, no tomllib), where the
+# parity check further down is skipped.
+PARSER_OK = r"""
+[a]   # a header with a comment
+x = 1
+neg = -3
+flag = true            # a comment after a value
+s = "a # not a comment"
+esc = "say \"hi\" \\ there"
+lit = 'C:\path'
+[b]
+stack = [
+  "x",   # first
+  'y',
+]
+one = ["p", "q"]  # trailing
+env = { A = "v", B = 2, C = 'lit' }
+"""
+def parsed(text):
+    """parse_toml_min's result, or the refusal as a value, so a wrong refusal fails a row instead of the suite."""
+    try:
+        return svc.parse_toml_min(text)
+    except SystemExit:
+        return "refused"
+
+
+check("parser: headers with comments, scalars, multi-line arrays, inline tables", parsed(PARSER_OK), {
+    "a": {"x": 1, "neg": -3, "flag": True, "s": "a # not a comment", "esc": 'say "hi" \\ there', "lit": "C:\\path"},
+    "b": {"stack": ["x", "y"], "one": ["p", "q"], "env": {"A": "v", "B": 2, "C": "lit"}},
+})
+try:
+    import tomllib
+    check("parser: reads the fixture exactly as tomllib does", parsed(PARSER_OK), tomllib.loads(PARSER_OK))
+except ModuleNotFoundError:
+    ok("parser: no tomllib here to compare with (the fixed expectations above still ran)")
+for label, text in [
+    ("an unterminated string", '[a]\nx = "abc\n'),
+    ("a bare word", "[a]\nx = foo\n"),
+    ("an inline table over several lines", '[a]\nenv = {\n A = "x"\n}\n'),
+    ("an array of tables", "[[a]]\nx = 1\n"),
+    ("a multi-line string", '[a]\nx = """\nabc\n"""\n'),
+    ("an array never closed", '[a]\nx = [\n "a",\n'),
+    ("a key before any table", 'x = 1\n'),
+]:
+    check(f"parser: refuses {label}, never guesses", dies(svc.parse_toml_min, text), 1)
+
+# ---- reads that cannot hang ---------------------------------------------------------
+check("sh: a timeout comes back as exit 124", svc.sh(["sleep", "5"], timeout=0.2).returncode, 124)
+check("sh: a missing binary comes back as exit 127", svc.sh(["svc-no-such-binary"]).returncode, 127)
+BLOCKS = "MainPID=10\nId=svc-a@global.service\nEnvironment=SVC_STACK=s \"X=a b\"\n\nMainPID=0\nId=svc-b@x.service\n"
+with stub(systemctl=lambda *a, **k: subprocess.CompletedProcess(a, 0, BLOCKS, "")):
+    props = svc.units_props(["svc-a@global.service", "svc-b@x.service"], "MainPID", "Environment")
+check("units_props: one systemctl show, a block per unit, keyed by Id",
+      (props["svc-a@global.service"]["MainPID"], props["svc-b@x.service"]["MainPID"],
+       svc.parse_env(props["svc-a@global.service"]["Environment"])), ("10", "0", {"SVC_STACK": "s", "X": "a b"}))
+
+
+def run_stack_behaviour(ctx, repo):
+    """What a stack DOES: start, refuse, take over, stop, down, and what status says. systemd and Docker are stubs."""
+    top = str(ctx.top)  # git's own path: on macOS a temp dir's /var is /private/var
+    other = "/elsewhere/other-wt"
+
+    # env resolution failures stop the start instead of leaving an empty value
+    check("env: a failing command substitution dies", dies(svc.resolve_env, ctx, {"X": "$(false)"}), 1)
+    check("env: a failing command inside a pipe dies", dies(svc.resolve_env, ctx, {"X": "$(false | tr a b)"}), 1)
+    check("env: a value that is not a table dies", dies(svc.resolve_env, ctx, "X=1"), 1)
+    check("env: a key that is not a variable name dies", dies(svc.resolve_env, ctx, {"1BAD": "x"}), 1)
+    check("env: a value sees the base env", svc.resolve_env(ctx, {"Y": "$B/y"}, {"B": "b"}), {"Y": "b/y"})
+
+    # compose_state: worktrees from Docker's labels, most containers first
+    rel = "dev/compose.yaml"
+    labels = [("app-dev", f"/w/one/{rel},/w/one/dev/compose.lan.yaml"), ("app-dev", f"/w/one/{rel}"),
+              ("app-dev", f"/w/two/{rel}"), ("other-proj", f"/w/three/{rel}")]
+    check("compose_state: counts its project's containers by worktree, most first",
+          svc.compose_state(ctx, ctx.defs["infra"], labels), {"running": 3, "worktrees": ["/w/one", "/w/two"]})
+    with stub(compose_labels=lambda: None):
+        check("compose_state: Docker not answering is running None, not 0",
+              svc.compose_state(ctx, ctx.defs["infra"]), {"running": None, "worktrees": []})
+
+    # stack_owners: the load-bearing parts' worktrees; a shared part never counts
+    with stub(is_active=lambda u: True, unit_env=lambda u: {"SVC_WORKTREE": top},
+              compose_state=lambda c, d, labels=None: {"running": 9, "worktrees": [other]}):
+        check("stack_owners: the load-bearing units' worktree, the shared compose part ignored",
+              svc.stack_owners(ctx, "dev-stack"), [top])
+
+    # start_stack: refuse, proceed, take over, fail early
+    calls = []
+
+    def record(tag, ret=None):
+        return lambda *a, **k: (calls.append((tag, a[1] if len(a) > 1 else a[0], k, a)), ret)[1]
+
+    def started(owners, take=False, compose_rc=0):
+        calls.clear()
+        with stub(stack_owners=lambda c, s: owners, stop_part=record("stop"),
+                  start_service=lambda c, n, env=None: calls.append(("start", n, env)),
+                  compose_action=lambda c, d, action, env=None: (calls.append(("compose", action, env)), compose_rc)[1],
+                  branch_of=lambda wt: "main"):
+            return svc.start_stack(ctx, "dev-stack", take=take)
+
+    check("start_stack: another worktree's stack is refused, nothing started", (started([other]), calls), (False, []))
+    check("start_stack: its own stack (or nobody's) is started",
+          (started([top, ""]), [c[1] for c in calls]), (True, ["up", "backend", "frontend"]))
+    started([other], take=True)
+    check("start_stack take: load-bearing parts stopped in reverse, the shared one never, then all started in order",
+          [(c[0], c[1]) for c in calls],
+          [("stop", "frontend"), ("stop", "backend"), ("compose", "up"), ("start", "backend"), ("start", "frontend")])
+    check("start_stack: each part gets the stack's env and its own",
+          (calls[2][2]["ORIGIN"], calls[3][2]["ISSUER"], calls[4][2]["SVC_STACK"]),
+          ("https://host.test:4330", "https://host.test:4330/realms/app", "dev-stack"))
+    ctx.defs["dev-stack"]["prepare"] = 'echo "$ORIGIN" > prepared; exit 3'
+    try:
+        check("start_stack: a failing prepare dies before anything is stopped or started",
+              (dies(started, [other], take=True), calls), (1, []))
+        check("start_stack: prepare runs in the worktree with the stack's env",
+              (repo / "prepared").read_text().strip(), "https://host.test:4330")
+    finally:
+        del ctx.defs["dev-stack"]["prepare"]
+    check("start_stack: a failing compose up dies before the parts after it",
+          (dies(started, [], compose_rc=1), [c[0] for c in calls]), (1, ["compose"]))
+
+    # the commands route stacks
+    routed = []
+    with stub(Ctx=lambda: ctx, start_stack=lambda c, n, take=False: (routed.append((n, take)), False)[1],
+              start_service=lambda c, n, env=None: routed.append((n, "service"))):
+        code = dies(svc.cmd_up, [])
+        check("up: no names starts each stack and the services outside one, never a part on its own",
+              routed, [("dev-stack", False), ("storybook", "service")])
+        check("up: a refused stack exits 3, so `svc up x && handover` stops", code, 3)
+        routed.clear()
+        svc.cmd_restart(["dev-stack"])
+        check("restart: a stack is taken over", routed, [("dev-stack", True)])
+    stopped = []
+    with stub(Ctx=lambda: ctx, stop_part=lambda c, p: stopped.append(p)):
+        svc.cmd_stop(["dev-stack"])
+    check("stop: a stack stops its load-bearing parts in reverse, never the shared one", stopped, ["frontend", "backend"])
+
+    # a part started on its own still gets its stack's env into the unit
+    runs = []
+    with stub(is_active=lambda u: False, systemctl=lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""),
+              sh=lambda args, **k: (runs.append(args), subprocess.CompletedProcess(args, 0, "", ""))[1]):
+        svc.start_service(ctx, "backend")
+    setenv = [runs[0][i + 1] for i, a in enumerate(runs[0]) if a == "--setenv"]
+    check("start_service: a part named alone gets its stack's env",
+          ("ISSUER=https://host.test:4330/realms/app" in setenv, "SVC_STACK=dev-stack" in setenv, runs[0][3]),
+          (True, True, "svc-backend@global.service"))
+
+    # down: what serves this worktree, and nothing another worktree serves
+    units = [{"unit": u, "active": "active", "sub": "running"} for u in
+             ["svc-backend@global.service", "svc-frontend@global.service", f"svc-storybook@{ctx.slug}.service",
+              "svc-tunnel@global.service"]]
+    envs = {"svc-backend@global.service": f"SVC_STACK=dev-stack SVC_WORKTREE={top}",
+            "svc-frontend@global.service": f"SVC_STACK=dev-stack SVC_WORKTREE={other}",
+            f"svc-storybook@{ctx.slug}.service": f"SVC_WORKTREE={top}",
+            "svc-tunnel@global.service": f"SVC_WORKTREE={top}"}
+    ctx.defs["db"] = {"compose": "dev/compose.yaml"}
+    try:
+        for owner, want in [(other, False), (top, True)]:
+            stops, composed = [], []
+            with stub(Ctx=lambda: ctx, list_units=lambda: units,
+                      units_props=lambda us, *p: {u: {"Environment": envs[u]} for u in us},
+                      systemctl=lambda *a, **k: (stops.append(a[1]) if a[0] == "stop" else None,
+                                                 subprocess.CompletedProcess(a, 0, "", ""))[1],
+                      compose_labels=lambda: [("app-dev", f"{owner}/{rel}")],
+                      compose_action=lambda c, d, action, env=None: composed.append(action)):
+                svc.cmd_down([])
+            if want:
+                check("down: this worktree's units and the stack parts serving it; not the other worktree's part, "
+                      "not a singleton", stops, ["svc-backend@global.service", f"svc-storybook@{ctx.slug}.service"])
+            check(f"down: a compose service running for {'this' if want else 'another'} worktree is "
+                  f"{'stopped' if want else 'left alone'}, a shared one never", composed, ["stop"] if want else [])
+    finally:
+        del ctx.defs["db"]
+
+    # status: the stack line
+    row = {"stack": "dev-stack", "stack_title": "Dev stack", "state": "active/running", "shared": False,
+           "url": "https://host.test:4330"}
+    with stub(branch_of=lambda wt: "story/x"):
+        check("status: one worktree is named with its branch and url", svc.stack_lines([{**row, "wt": top}]),
+              [f"\nDev stack [dev-stack]: serving {repo.name} (story/x) at https://host.test:4330"])
+        check("status: two worktrees say MIXED; shared and stopped rows do not count", svc.stack_lines([
+            {**row, "wt": top}, {**row, "wt": other}, {**row, "wt": "/w/shared", "shared": True},
+            {**row, "wt": "/w/stopped", "state": "inactive/dead"}]),
+            [f"\nDev stack [dev-stack]: MIXED: other-wt, {repo.name}"])
+
+    # one per machine unless the stack says otherwise
+    ctx.defs["dev-stack"]["singleton"] = False
+    try:
+        check("slug: a stack with singleton = false runs its parts per worktree", svc.unit_for(ctx, "backend"),
+              f"svc-backend@{ctx.slug}.service")
+    finally:
+        del ctx.defs["dev-stack"]["singleton"]
+
+    # compose file handling
+    (repo / "My.Dir").mkdir()
+    (repo / "My.Dir" / "c.yaml").write_text("services: {}\n")
+    check("compose_project: no name: falls back to the folder, as compose does",
+          svc.compose_project(ctx, {"compose": "My.Dir/c.yaml"}), "mydir")
+    check("compose: a missing overlay file dies",
+          dies(svc.compose_files, ctx, {"compose": ["dev/compose.yaml", "dev/missing.yaml"]}), 1)
+
+    # config --json: one shape for every row
+    rows = svc.config_json(ctx)["services"]
+    check("config --json: every row has the same keys", len({tuple(sorted(r)) for r in rows}), 1)
+    by = {r["name"]: r for r in rows}
+    check("config --json: a stack row", (by["dev-stack"]["parts"], by["dev-stack"]["load_bearing"], by["dev-stack"]["url"]),
+          (["infra", "backend", "frontend"], ["backend", "frontend"], "$ORIGIN"))
+    check("config --json: outside a stack, stack is \"\"; a port_base is kept",
+          (by["storybook"]["stack"], by["storybook"]["port_base"], by["infra"]["project"]), ("", 6006, "app-dev"))
+
+
 # ---- stacks ------------------------------------------------------------------
 # A stack starts its parts with one environment, from one worktree; its load-bearing parts (every part not
 # `shared`) decide whose stack it is. Built on a temp repo: Ctx reads git, and resolve_env runs bash in the worktree.
-import json as _json
-import subprocess as _sp
 with tempfile.TemporaryDirectory() as td:
     repo = pathlib.Path(td) / "app"
     (repo / "dev").mkdir(parents=True)
-    _sp.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
     (repo / "dev" / "compose.yaml").write_text("name: app-dev\nservices: {}\n")
     (repo / "dev" / "compose.lan.yaml").write_text("services: {}\n")
     (repo / "services.toml").write_text("""
@@ -324,14 +560,15 @@ port_base = 6006
         # it a file requiring `${ORIGIN:?}` refuses the stop from any shell that has not exported it.
         seen = []
         real_run = svc.subprocess.run
-        svc.subprocess.run = lambda args, env=None, **kw: ((seen.append((args, env)), _sp.CompletedProcess(args, 0))[1]
+        svc.subprocess.run = lambda args, env=None, **kw: ((seen.append((args, env)), subprocess.CompletedProcess(args, 0))[1]
                                                           if args[0] == "docker" else real_run(args, env=env, **kw))
         try:
             svc.stop_part(ctx, "infra")
         finally:
             svc.subprocess.run = real_run
-        check("compose stop: a stack part is stopped with its stack's env",
-              (seen[0][0][-1], seen[0][1].get("ORIGIN")), ("stop", "https://host.test:4330"))
+        check("compose stop: one docker call, both files, the stack's env",
+              (len(seen), [a for a in seen[0][0] if a.endswith(".yaml")].__len__(), seen[0][0][-1],
+               seen[0][1].get("ORIGIN")), (1, 2, "stop", "https://host.test:4330"))
         cfg = svc.config_json(ctx)
         kinds = {r["name"]: r["kind"] for r in cfg["services"]}
         check("config --json: kinds", kinds, {"dev-stack": "stack", "infra": "compose", "backend": "cmd", "frontend": "cmd", "storybook": "cmd"})
@@ -355,6 +592,8 @@ port_base = 6006
             bad("stack: an undefined part is refused", "accepted")
         except SystemExit:
             ok("stack: an undefined part is refused")
+        del ctx.defs["outer"], ctx.defs["broken"]
+        run_stack_behaviour(ctx, repo)
     finally:
         os.chdir(cwd)
 

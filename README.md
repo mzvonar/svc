@@ -41,7 +41,7 @@ svc up                    # start everything in ./services.toml
 svc up dev-server         # or one service; idempotent; prints PORT
 svc logs dev-server -f
 svc restart dev-server
-svc down                  # stop this worktree's processes
+svc down                  # stop what serves this worktree (shared stack parts stay up)
 svc run --name tun -- npx localtunnel --port 3000   # ad-hoc, auto-reaped
 ```
 
@@ -60,8 +60,8 @@ cmd = "cloudflared tunnel run dev"
 singleton = true           # one per machine
 ```
 
-A **stack** starts everything one thing needs from one worktree, with one environment, and says which worktree and
-branch it serves:
+A **stack** starts everything one thing needs from one worktree, with one
+environment, and says which worktree and branch it serves:
 
 ```toml
 [dev-stack]
@@ -73,7 +73,7 @@ prepare = "./dev/setup.sh"                        # optional, runs in the worktr
 
 [infra]
 compose = ["dev/compose.yaml", "dev/compose.lan.yaml"]
-shared = true            # not load-bearing: any worktree's will do
+shared = true            # serves any worktree's code: not load-bearing
 
 [backend]
 cmd = "./gradlew bootRun"
@@ -83,11 +83,28 @@ env = { ISSUER = "$ORIGIN/realms/app" }
 cmd = "pnpm dev"
 ```
 
-`svc up dev-stack` starts it; `svc restart dev-stack` from another worktree takes it over (the parts not marked
-`shared` restart from there); `svc stop dev-stack` stops those parts and leaves the shared ones running;
-`svc status` ends with `Dev stack [dev-stack]: serving <worktree> (<branch>)  <url>`. `svc config --json` gives the
-definitions to tools. Write a stack's lists and `env` tables on one line: on a Python before 3.11 (no `tomllib`) svc
-reads only that form.
+- `svc up dev-stack` runs `prepare`, then starts the parts in order. A stack's
+  parts are one per machine unless the stack says `singleton = false`. When
+  the stack already serves another worktree, `up` starts nothing and exits 3.
+- `svc restart dev-stack` from another worktree takes it over: the parts not
+  marked `shared` (the load-bearing ones) restart from there. Compose brings
+  the shared ones up from there too, which recreates only the containers whose
+  definition differs in that worktree (a bind mount of its files, say); the
+  rest keep running.
+- `svc stop dev-stack` stops the load-bearing parts and leaves the shared ones
+  running. `svc down` stops them too when they serve this worktree.
+- `svc status` prints, under its table, `Dev stack [dev-stack]: serving
+  <worktree> (<branch>) at <url>`, or `MIXED:` when the load-bearing parts run
+  from different worktrees.
+- `svc config --json` gives the definitions to tools: one row per definition,
+  every row with the same keys; a stack's `url` there is its unexpanded
+  template.
+- `env` values, `prepare` and `cmd` run through bash in the worktree, on `stop`
+  too (compose renders its files with the stack's env on every command): a
+  `services.toml` is code, as a `package.json` script is.
+- Write an inline table (`env = { … }`) on one line. On a Python before 3.11 (no
+  `tomllib`) svc reads the common subset itself and refuses, with the line
+  number, anything outside it.
 
 ## Claude Code integration
 
@@ -113,12 +130,15 @@ scripts/plugin-freshness.sh    the skill's opening staleness check — a COPY of
                                THERE first; the self-test compares the two line for line
                                whenever that checkout sits beside this one.
 scripts/tests/svc.test.py      self-test: the /proc ownership walk, pid reuse, the user-bus
-                               fallback, install.sh's probe order, and the skill's wiring
+                               fallback, install.sh's probe order, the skill's wiring, the
+                               TOML fallback parser, and what a stack does (start, refuse,
+                               take over, stop, down, status)
 install.sh
 ```
 
-Run the self-test after touching `bin/svc`, `install.sh` or the skill — it needs nothing
-installed and starts no processes (the process tree it walks is synthetic):
+Run the self-test after touching `bin/svc`, `install.sh` or the skill. It needs git and
+bash, and starts nothing: the process tree it walks is synthetic, systemd and Docker are
+stubbed, and the stack tests run in a temporary git repository:
 
 ```bash
 python3 scripts/tests/svc.test.py
